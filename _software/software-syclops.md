@@ -21,7 +21,7 @@ Related Datasets
 
 [SyCLoPS 1988-2014 HighResMIP LPS Catalog](https://zenodo.org/records/18226201)
 
-[SyCLoPS 1988-2014 HighResMIP Tropical Cyclone (TC) Catalog](https://zenodo.org/records/18178615)
+[SyCLoPS 1988-2014 HighResMIP Tropical Cyclone Catalog](https://zenodo.org/records/18178615)
 
 Citation
 ======
