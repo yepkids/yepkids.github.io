@@ -10,6 +10,7 @@ const STATES = 'AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA M
 let stations = [], controller;
 const memoryCache = new Map();
 let databasePromise;
+let nextModelRequestAt = 0;
 function database() {
   if (!databasePromise) databasePromise = new Promise(resolve => {
     if (!globalThis.indexedDB) return resolve(null);
@@ -61,12 +62,55 @@ async function request(url, signal, asText = false) {
   const timer = setTimeout(() => timeout.abort(), 60000);
   try {
     const response = await fetch(url, { signal: timeout.signal });
-    const body = asText ? await response.text() : await response.json();
-    if (!response.ok || body?.error) throw new Error(`HTTP ${response.status}: ${body?.reason || 'Data service request failed'}`);
+    const body = asText ? await response.text() : await response.json().catch(error => {
+      if (response.ok) throw error;
+      return null;
+    });
+    if (!response.ok || body?.error) {
+      const error = new Error(`HTTP ${response.status}: ${body?.reason || 'Data service request failed'}`);
+      error.status = response.status;
+      error.retryAfter = response.headers.get('Retry-After');
+      throw error;
+    }
     return body;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
+  }
+}
+function wait(ms, signal) {
+  signal?.throwIfAborted();
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, ms);
+    function abort() { clearTimeout(timer); reject(signal.reason || new DOMException('Cancelled', 'AbortError')); }
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
+function retryDelay(header, attempt) {
+  if (header) {
+    const seconds = Number(header);
+    const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
+    if (Number.isFinite(delay) && delay >= 0) return delay;
+  }
+  return 30000 * 2 ** attempt;
+}
+async function retryingRequest(url, signal, asText = false, service = 'Open-Meteo') {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (service === 'Open-Meteo') {
+      await wait(Math.max(0, nextModelRequestAt - Date.now()), signal);
+      nextModelRequestAt = Date.now() + 1100;
+    }
+    try { return await request(url, signal, asText); }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (error.status !== 429) throw error;
+      if (attempt === 2) throw new Error(`${service} is still rate limiting requests. Try again later; completed historical downloads are saved in this browser.`);
+      const delay = retryDelay(error.retryAfter, attempt);
+      if (delay > 300000) throw new Error(`${service} requested a wait longer than five minutes. Try again later; completed historical downloads are saved in this browser.`);
+      el('status').textContent = `${service} rate limit reached. Retrying in ${Math.ceil(delay / 1000)} seconds…`;
+      await wait(delay, signal);
+    }
   }
 }
 const option = (value, text) => new Option(text, value);
@@ -94,12 +138,14 @@ async function loadStations() {
 async function modelRun(station, runDay, targetDay, signal, historical) {
   const [longitude, latitude] = station.geometry.coordinates;
   const url = new URL('https://single-runs-api.open-meteo.com/v1/forecast');
-  url.search = new URLSearchParams({ latitude, longitude, run: `${runDay}T12:00`, models: MODEL.id,
+  url.search = new URLSearchParams({ latitude, longitude, run: `${runDay}T12:00`, models: MODEL.id, forecast_days: 3,
     hourly: HOURLY_FIELDS, temperature_unit: 'fahrenheit', wind_speed_unit: 'kn', precipitation_unit: 'inch', timeformat: 'unixtime' });
   const key = `${url}|${targetDay}`;
-  const saved = historical ? await cached('runs', key) : null;
+  const previousUrl = new URL(url);
+  previousUrl.searchParams.delete('forecast_days');
+  const saved = historical ? (await cached('runs', key) || await cached('runs', `${previousUrl}|${targetDay}`)) : null;
   if (saved && Date.now() - saved.created < 7 * 86400000) return saved.values;
-  const data = await request(url, signal);
+  const data = await retryingRequest(url, signal);
   const values = aggregateForecast(data.hourly, targetDay);
   if (!features(values)) throw new Error('A required forecast input is missing from this run');
   if (historical) await cached('runs', key, { created: Date.now(), values });
@@ -143,7 +189,7 @@ async function observations(station, days, signal) {
     url.searchParams.append('report_type', '3');
     url.searchParams.append('report_type', '4');
     el('status').textContent = `Downloading station reports for ${month}…`;
-    rows.push(...parseAsosCSV(await request(url, signal, true)));
+    rows.push(...parseAsosCSV(await retryingRequest(url, signal, true, 'Iowa Mesonet')));
   }
   return new Map(days.map(day => [day, aggregateObservations(rows, day)]));
 }
@@ -223,10 +269,10 @@ el('form').addEventListener('submit', async event => {
       } catch (error) {
         signal.throwIfAborted();
         warnings.push(`${day}: ${error.message}`);
-        if (/limit|429/i.test(error.message)) throw new Error('Open-Meteo rate limit reached. Wait before retrying; completed downloads are cached.');
+        if (/limit|429/i.test(error.message)) throw error;
       }
       el('progress').value = (i + 1) / 134 * 100;
-      await new Promise(resolve => setTimeout(resolve, 150));
+      await wait(150, signal);
     }
     signal.throwIfAborted();
     if (warnings.length > 6) warnings.splice(6, warnings.length - 6, `${warnings.length - 6} additional archived runs were unavailable.`);
