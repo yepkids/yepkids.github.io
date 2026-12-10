@@ -15,9 +15,9 @@ function database() {
   if (!databasePromise) databasePromise = new Promise(resolve => {
     if (!globalThis.indexedDB) return resolve(null);
     let request;
-    try { request = indexedDB.open('ai-forecast-v2', 2); } catch { resolve(null); return; }
+    try { request = indexedDB.open('ai-forecast-v2', 3); } catch { resolve(null); return; }
     request.onupgradeneeded = () => {
-      for (const name of ['runs', 'models']) {
+      for (const name of ['runs', 'models', 'observations']) {
         if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
       }
     };
@@ -170,28 +170,25 @@ async function latestRun(station, signal) {
 }
 async function observations(station, days, signal) {
   const first = days[0], last = days.at(-1);
-  const months = [];
-  for (let month = first.slice(0, 7); month <= shiftDay(last, 1).slice(0, 7); month = shiftDay(`${month}-01`, 32).slice(0, 7)) months.push(month);
-  const rows = [];
-  for (const month of months) {
-    signal.throwIfAborted();
-    const next = shiftDay(`${month}-01`, 32).slice(0, 7);
-    const url = new URL('https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py');
-    url.search = new URLSearchParams({ station: station.id, data: 'tmpf,gust,sknt,p01i',
-      year1: month.slice(0, 4), month1: Number(month.slice(5)), day1: 1,
-      year2: next.slice(0, 4), month2: Number(next.slice(5)), day2: 1,
-      tz: 'Etc/UTC', format: 'onlycomma', latlon: 'no', elev: 'no',
-      missing: 'M', trace: 'T', direct: 'no', report_type: '3,4' });
-    // URLSearchParams must repeat parameters for the IEM ASOS request.
-    url.searchParams.delete('data');
-    for (const field of ['tmpf', 'gust', 'sknt', 'p01i']) url.searchParams.append('data', field);
-    url.searchParams.delete('report_type');
-    url.searchParams.append('report_type', '3');
-    url.searchParams.append('report_type', '4');
-    el('status').textContent = `Downloading station reports for ${month}…`;
-    rows.push(...parseAsosCSV(await retryingRequest(url, signal, true, 'Iowa Mesonet')));
-  }
-  return new Map(days.map(day => [day, aggregateObservations(rows, day)]));
+  const end = shiftDay(last, 2); // The last 06–06 UTC cycle needs reports through the following morning.
+  const key = `observations|${station.properties.network}|${station.id}|${first}|${end}`;
+  const saved = await cached('observations', key);
+  if (saved && Date.now() - saved.created < 7 * 86400000) return new Map(saved.values);
+  signal.throwIfAborted();
+  const url = new URL('https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py');
+  url.search = new URLSearchParams({ station: station.id,
+    year1: first.slice(0, 4), month1: Number(first.slice(5, 7)), day1: Number(first.slice(8)),
+    year2: end.slice(0, 4), month2: Number(end.slice(5, 7)), day2: Number(end.slice(8)),
+    tz: 'Etc/UTC', format: 'onlycomma', latlon: 'no', elev: 'no',
+    missing: 'M', trace: 'T', direct: 'no' });
+  for (const field of ['tmpf', 'gust', 'sknt', 'p01i']) url.searchParams.append('data', field);
+  url.searchParams.append('report_type', '3');
+  url.searchParams.append('report_type', '4');
+  el('status').textContent = `Downloading station reports for ${first} through ${last}…`;
+  const rows = parseAsosCSV(await retryingRequest(url, signal, true, 'Iowa Mesonet'));
+  const values = days.map(day => [day, aggregateObservations(rows, day)]);
+  await cached('observations', key, { created: Date.now(), values });
+  return new Map(values);
 }
 function cell(text, tag = 'td') { const node = document.createElement(tag); node.textContent = text; return node; }
 const format = (value, variable) => finite(value) ? value.toFixed(variable.digits) : 'Unavailable';
